@@ -1,57 +1,46 @@
 name: 🚀 Deploy Dad Jokes App to Netlify
 
 on:
-  workflow_dispatch: # 手动触发
+  workflow_dispatch:
   push:
     branches:
-      - main         # 推送 main 分支时自动触发
+      - main
 
 jobs:
   create-and-deploy:
     name: Create Vite + React App & Deploy to Netlify
     runs-on: ubuntu-latest
 
-    # NETLIFY_AUTH_TOKEN 作为 job 级环境变量，所有 steps 均可使用
     env:
       NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
 
     steps:
-      # ──────────────────────────────────────────────────────────────
-      # Step 1 · Checkout
-      # ──────────────────────────────────────────────────────────────
       - name: 📦 Checkout Repository
         uses: actions/checkout@v4
 
-      # ──────────────────────────────────────────────────────────────
-      # Step 2 · Node.js
-      # ──────────────────────────────────────────────────────────────
       - name: 🟢 Setup Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      # ──────────────────────────────────────────────────────────────
-      # Step 3 · 安装 Netlify CLI
-      #   等价于: npm install -g netlify-cli@latest
-      # ──────────────────────────────────────────────────────────────
       - name: 📥 Install Netlify CLI (Latest)
         run: |
           npm install -g netlify-cli@latest
           netlify --version
 
       # ──────────────────────────────────────────────────────────────
-      # Step 4 · 写入 config.json 完成登录（替代交互式 netlify login）
+      # Step 4 · 写入 config.json 完成登录
       #
-      #   Linux runner 路径：~/.config/netlify/config.json
-      #   macOS 路径：~/Library/Preferences/netlify/config.json
-      #   Windows 路径：AppData\Roaming\netlify\Config\config.json
+      # ❌ 旧方案：netlify status
+      #    → 同时检查"用户认证" + "当前目录是否链接项目"
+      #    → 项目未创建时，第二项必然失败，退出码 1
       #
-      #   通过 Netlify API 获取 userId 后，用 jq 安全构建 JSON
-      #   （避免 token 中特殊字符破坏 JSON 结构）
+      # ✅ 新方案：netlify api getCurrentUser
+      #    → 纯 REST API 调用，只验证 Token 有效性
+      #    → 不依赖任何本地项目上下文
       # ──────────────────────────────────────────────────────────────
       - name: 🔐 Configure Netlify Auth via config.json
         run: |
-          # 将 token 标记为敏感值，防止出现在后续任何日志行中
           echo "::add-mask::${NETLIFY_AUTH_TOKEN}"
 
           echo "🔑 Fetching Netlify user profile via API..."
@@ -69,11 +58,9 @@ jobs:
           USER_EMAIL=$(echo "${USER_JSON}" | jq -r '.email // ""')
           echo "✅ 已认证为：${USER_NAME} (${USER_EMAIL})"
 
-          # Linux runner 配置目录
           CONFIG_DIR="${HOME}/.config/netlify"
           mkdir -p "${CONFIG_DIR}"
 
-          # jq -n 安全写入，--arg 自动处理转义，零注入风险
           jq -n \
             --arg uid   "${USER_ID}"    \
             --arg uname "${USER_NAME}"  \
@@ -98,28 +85,32 @@ jobs:
 
           echo "✅ config.json 已写入：${CONFIG_DIR}/config.json"
 
-          # 验证认证是否生效
-          echo "🔍 验证 CLI 认证状态..."
-          netlify status
+          # ── 验证 CLI Token 有效性 ─────────────────────────────────
+          # netlify api getCurrentUser  → 纯 API 调用，无需项目上下文
+          # 对比旧方案: netlify status  → 还会检查 .netlify/state.json
+          # ─────────────────────────────────────────────────────────
+          echo "🔍 验证 CLI Token 有效性（netlify api getCurrentUser）..."
+          CLI_USER=$(netlify api getCurrentUser 2>&1)
+          CLI_EXIT=$?
 
-      # ──────────────────────────────────────────────────────────────
-      # Step 5 · 创建 Vite + React 项目
-      #   等价于:
-      #     npm create vite@latest dad-jokes -- --template react
-      #     cd dad-jokes && npm install
-      # ──────────────────────────────────────────────────────────────
+          if [ ${CLI_EXIT} -ne 0 ]; then
+            echo "::error::CLI Token 验证失败：${CLI_USER}"
+            exit 1
+          fi
+
+          CLI_NAME=$(echo "${CLI_USER}"  | jq -r '.full_name // "N/A"')
+          CLI_EMAIL=$(echo "${CLI_USER}" | jq -r '.email // "N/A"')
+          echo "✅ CLI Token 验证成功！"
+          echo "   Name : ${CLI_NAME}"
+          echo "   Email: ${CLI_EMAIL}"
+
       - name: ⚡ Create Vite + React Project (dad-jokes)
         run: |
-          echo "📁 使用 Vite + React 模板创建 dad-jokes 项目..."
-          # 同时提供项目名和 --template，无需任何交互式输入
           npm create vite@latest dad-jokes -- --template react --no-interactive
           cd dad-jokes
           npm install
           echo "✅ 项目创建完毕，依赖安装成功"
 
-      # ──────────────────────────────────────────────────────────────
-      # Step 6 · 构建生产包
-      # ──────────────────────────────────────────────────────────────
       - name: 🔨 Build Production Bundle
         run: |
           cd dad-jokes
@@ -128,20 +119,13 @@ jobs:
           ls -lh dist/
 
       # ──────────────────────────────────────────────────────────────
-      # Step 7 · 创建 Netlify 站点（等价于 netlify init 的建站步骤）
-      #
-      #   命名规则（5字符，有规律）：
-      #     "dad"（固定前缀，贴合项目主题）
-      #     + 2 个随机辅音字母（排除元音，可读性强）
-      #     示例：dadfk · dadnm · dadrv · dadbx · dadwp
-      #
-      #   直接调用 Netlify REST API 创建站点，完全绕过 CLI 交互提示
-      #   最多重试 5 次（应对 HTTP 422 名称冲突）
+      # Step 7 · 创建 Netlify 站点（netlify init 等价）
+      #   + 创建 .netlify/state.json 链接本地项目与远端站点
+      #   + 此后在 dad-jokes/ 目录内执行 netlify status 才有意义
       # ──────────────────────────────────────────────────────────────
       - name: 🌐 netlify init  —  Create Netlify Site
         id: init
         run: |
-          # 辅音字母集（排除 a e i o u）
           CONSONANTS="bcdfghjklmnpqrstvwxz"
           SITE_NAME=""
           SITE_ID=""
@@ -152,7 +136,6 @@ jobs:
             CANDIDATE="dad${C1}${C2}"
             echo "⏳ 第 ${ATTEMPT}/5 次尝试 — 站点名：'${CANDIDATE}'"
 
-            # POST /api/v1/sites 创建新站点
             HTTP=$(curl --silent \
               -w "%{http_code}" \
               -o /tmp/netlify_site.json \
@@ -175,14 +158,12 @@ jobs:
               break
             fi
 
-            # 打印错误原因
             ERR=$(echo "${BODY}" | jq -r '
               if   .errors  then (.errors | join(", "))
               elif .message then .message
               else               "unknown error"
               end' 2>/dev/null || echo "unknown error")
-            echo "⚠️  HTTP ${HTTP} — ${ERR}"
-            echo "   换个名字重试..."
+            echo "⚠️  HTTP ${HTTP} — ${ERR}，换名重试..."
           done
 
           if [ -z "${SITE_ID}" ]; then
@@ -190,16 +171,24 @@ jobs:
             exit 1
           fi
 
-          # 将站点信息传递给后续 steps
+          # 写入 .netlify/state.json，将本地项目与 Netlify 站点关联
+          # 等价于 netlify link --id <SITE_ID> 的效果
+          mkdir -p dad-jokes/.netlify
+          jq -n --arg id "${SITE_ID}" '{"siteId": $id}' \
+            > dad-jokes/.netlify/state.json
+          echo "✅ .netlify/state.json 已写入（site linked）"
+
           echo "site_id=${SITE_ID}"     >> "$GITHUB_OUTPUT"
           echo "site_name=${SITE_NAME}" >> "$GITHUB_OUTPUT"
 
-      # ──────────────────────────────────────────────────────────────
-      # Step 8 · 部署到生产环境
-      #   等价于: netlify deploy --prod --open
-      #   （--open 在 CI 中省略，无法打开浏览器）
-      #   通过 NETLIFY_SITE_ID 环境变量指定目标站点
-      # ──────────────────────────────────────────────────────────────
+          # ── 此时再运行 netlify status 才正确 ─────────────────────
+          # 项目已创建 + state.json 已写入，两个检查项都能通过
+          # ─────────────────────────────────────────────────────────
+          echo ""
+          echo "🔍 netlify status（项目已链接，验证完整状态）..."
+          cd dad-jokes
+          NETLIFY_SITE_ID="${SITE_ID}" netlify status
+
       - name: 🚀 netlify deploy --prod
         id: deploy
         env:
@@ -213,17 +202,12 @@ jobs:
             --dir=dist \
             --message "🤖 Initial deploy via GitHub Actions" 2>&1)
 
-          # 输出完整部署日志
           echo "${DEPLOY_LOG}"
 
-          # ── 提取生产 URL ──────────────────────────────────────────
-          # CLI 输出格式：
-          #   Website URL:       https://dadxx.netlify.app
           URL=$(echo "${DEPLOY_LOG}" \
             | grep -i "Website URL" \
             | awk '{print $NF}')
 
-          # 降级方案：从站点名推断 URL
           if [ -z "${URL}" ]; then
             URL="https://${{ steps.init.outputs.site_name }}.netlify.app"
             echo "⚠️  未能从日志解析 URL，使用推断地址：${URL}"
@@ -233,9 +217,6 @@ jobs:
           echo ""
           echo "🌍 Production URL: ${URL}"
 
-      # ──────────────────────────────────────────────────────────────
-      # Step 9 · 控制台打印部署结果（含完整 URL）
-      # ──────────────────────────────────────────────────────────────
       - name: 📊 Print Deployment Result
         run: |
           SITE="${{ steps.init.outputs.site_name }}"
@@ -254,10 +235,6 @@ jobs:
           printf '╚══════════════════════════════════════════════════════╝\n'
           printf '\n'
 
-      # ──────────────────────────────────────────────────────────────
-      # Step 10 · 写入 GitHub Job Summary
-      #   Actions 运行页面可直接点击链接访问部署站点
-      # ──────────────────────────────────────────────────────────────
       - name: 📝 Write GitHub Job Summary
         if: always()
         run: |
